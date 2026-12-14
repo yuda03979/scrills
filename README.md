@@ -2,6 +2,8 @@
 
 **Skills you can read, import and run.**
 
+[![DOI: 10.5281/zenodo.25213032](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25213032-blue)](https://doi.org/10.5281/zenodo.25213032)
+
 A scrill is a folder with a `README.md` and a Python `__init__.py`. The README
 explains what it does. Import its functions to compose them, run its `main()`
 from a shell, or just read the notes. The same folder works across coding agents
@@ -141,6 +143,10 @@ and return only the final result. These approaches can coexist.
 
 ## Citation and license
 
-Use [CITATION.cff](https://github.com/yuda03979/scrills/blob/main/CITATION.cff)
-to cite the software. [Apache-2.0](https://github.com/yuda03979/scrills/blob/main/LICENSE).
+To cite Scrills as a project, use [CITATION.cff](https://github.com/yuda03979/scrills/blob/main/CITATION.cff)
+or the [Zenodo DOI for all versions](https://doi.org/10.5281/zenodo.25213032).
+For reproducible work, cite the specific version DOI listed in the
+[release notes](https://github.com/yuda03979/scrills/releases).
+
+[Apache-2.0](https://github.com/yuda03979/scrills/blob/main/LICENSE).
 Copyright 2026 Yuda Mandelbaum.

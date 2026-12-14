@@ -9,6 +9,7 @@ abstract: >-
   Scrills is a command-line tool for discovering, reading, importing and running
   reusable Python capabilities across coding agents and terminal sessions.
 license: Apache-2.0
+doi: "10.5281/zenodo.25213032"
 repository-code: "https://github.com/yuda03979/scrills"
 url: "https://yuda03979.github.io/scrills/"
 keywords:
