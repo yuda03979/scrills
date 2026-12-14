@@ -1,0 +1,1189 @@
+#!/usr/bin/env python3
+# scrills: skills you import instead of read. Python 3.13+, stdlib only, driven from bash in any harness.
+#
+# A scrill is a package under .scrills: <groups>/<name>/__init__.py and a required README.md.
+# Groups have no initializer. A static namespace walk shares Python's package/module/namespace
+# precedence across layers; concrete packages stop discovery, including undocumented ones.
+# List/read/run use dotted leaf identities, never import parents, and report namespace blockers.
+# Branch-local realpath ancestry stops symlink cycles without hiding independent aliases.
+# README is the human/agent manual and the only metadata source; entry docstrings explain
+# the API and implementation. There are no legacy manual fallbacks. _runtime.py holds the one
+# restricted parser used by list, read and the registry, loaded by installation path under -I.
+# read prints the entire README and entry source, never importing the target, creating a venv
+# or recording a run. Follow relevant implementation imports before execution: reading the
+# entry alone is not a complete review. Two layers, project over user: the nearest
+# .scrills walking up from the cwd (never the user library, never the default ~/.scrills even
+# when SCRILLS_HOME points elsewhere, and never one owned by another uid - that one is ignored
+# aloud, the CVE-2022-24765 class), then the user library at $SCRILLS_HOME or ~/.scrills, which
+# also hosts the generated .venv. A folder whose name starts with '_' is an invisible draft.
+# Invalid components and incomplete scrill-shaped folders are named with their reasons.
+# Namespace groups are not scrills; their children are. Discovery stops at scrill packages. A
+# project scrill shadowing a different user scrill is process-wide - other scrills' imports get
+# the project one - so py and run say so in one stderr line. A stray <name>.py at a layer root
+# resolves the same way (a scrill folder beats it within its own layer), joins that notice, and
+# list points at it.
+#
+# The venv is the runtime; this CLI is a thin dispatcher. The resolver lives inside the venv
+# (site-packages/_scrills_pth.py + scrills.pth, copied from scripts/_resolver.py beside this
+# file and rewritten atomically whenever the bundled source changes): at every interpreter start
+# it synthesizes the `scrills` package over the layer dirs in $SCRILLS_LAYERS (else the user
+# library), so siblings import relatively, one scrill imports
+# another with `from scrills import <name>`, and worker processes the venv python spawns can
+# import scrills too. The CLI relaunches itself onto the venv python when one exists, so the same
+# interpreter parses, gates, and runs - no version skew between check and execution. Every child
+# runs -I (cwd and PYTHONPATH can never shadow an import; project code belongs to the project's
+# own tooling) with pycache redirected to <home>/.pycache so committed .scrills folders stay
+# clean.
+#
+# `py` and `run` both execv the venv python, so the pid is real and signals stay natural. `py`
+# runs stdin once: stdout passes through, the trailing expression echoes like a REPL (capped at
+# $SCRILLS_ECHO_CAP chars, default 8192, 0 = uncapped), top level may await, the snippet runs in
+# a real __main__ module, and nothing persists between calls. Code travels to the child over
+# stdin, never argv, so secrets stay out of ps. Both verbs execv the venv python onto
+# scripts/_runtime.py, a real file beside this one - no generated source: the run context travels as
+# JSON in SCRILLS_BOOT_CTX (popped the moment the boot starts, so nothing downstream sees it) and
+# the child's argv carries no code at all. For run, the boot clears its __main__ file identity so
+# multiprocessing spawn/forkserver workers don't re-execute the boot as the user's main file.
+# `run <name>` executes a scrill that defines main() as a program (console-scripts idiom:
+# sys.argv is set, main()'s return value is the exit code; an async main is awaited). Runnability
+# is gated once, in the boot after the import
+# (callable(module.main)) under the interpreter that actually runs the scrill - so a scrill
+# without main() has its top level run (imports, constants, defs by convention) before the boot
+# refuses with exit 2. `install` hands everything after it to the venv's pip - the one
+# explicit write to the shared environment, never implicit. The version lives once, in the
+# repository's skills/scrills/SKILL.md frontmatter.
+#
+# Every py/run is registered by the runner, never by the scrill: a live card at
+# <home>/.runs/<pid>.json while it runs, one appended line in <home>/.runs/log.jsonl when it
+# ends. Metadata only - verb, name, a W3C-shaped run id (a valid TRACEPARENT in the environment
+# is joined, and the boot sets TRACEPARENT for everything the run starts, so chained runs share
+# one trace; SCRILLS_CLI is set to this file's own path, so a run can spawn nested scrills
+# children without finding the command on PATH - python3 must still be on PATH), pid, cwd, who, timing,
+# exit (wrapped to 0..255 like the OS wraps it, so the record always equals what the caller
+# observed), the scrills the run imported with their versions,
+# and on an uncaught exception its type and where it broke (for a compile error, where the
+# compiler found it; never a location inside core plumbing, this file or the boot) - never code, argv,
+# output, or the exception message. A scrill names the exits its main() chooses in a module
+# constant EXITS = {1: "no answer"}; such a run is recorded with status `outcome` and that
+# name beside it, instead of `error` - a scrill adds to the record, it never writes core's
+# own fields.
+# The card is written and flock'd before execv;
+# the lock rides the inherited fd into the run (the boot then marks it close-on-exec, so programs
+# the run launches never hold it - only pure forks do) and the kernel drops it on any death, so a
+# sweep probes the lock, not the pid: lock free = the run died uncleanly, turned into a `died` log
+# line - crash visibility with no supervisor, no recycled-pid ghosts (kill(pid, 0) remains only
+# as the fallback where flock is unsupported). Sweeps run serialized under a flock, a death is
+# appended only when its run id isn't already in the log, and a card is removed only after its
+# record lands - a death is recorded exactly once; a card that can't be read or recorded is kept
+# and named. The outcome line is written from an atexit hook,
+# after non-daemon threads joined, so `ok` means actually finished - and only by the process
+# that booted: a forked child inherits the hook but never finalizes the parent's record. `who` comes from
+# $SCRILLS_WHO when set (harness extensions and cron lines label themselves; the core sniffs no
+# vendor variables), else tty/unknown. `ps` shows running, newly-found-dead, and the last 24h;
+# readers hold a shared lock on stable log.lock across both history files, and rotation past 1 MiB
+# needs its non-blocking exclusive lock (a blocked writer skips rotation and still appends).
+# Registry writes never break a run - any failure degrades to a no-op.
+# Responses are separate: every admitted py/run automatically retains stdout and stderr under
+# <home>/.results/<id>. Output goes directly to files. The boot's finalizer returns the saved
+# response BEFORE exiting, so nested callers cannot overtake its output. A response larger than
+# one history page (8192 bytes, both streams together) is led by one stderr receipt - the run ID
+# and each saved size - so a clipped delivery shows and the rest is read by ID; a smaller one
+# returns exactly as written, and an unflushed or unreturnable one always names its ID.
+# _runtime.py saves that same output and retrieves bytes by ID; no stored metadata or live
+# copier. The history listing takes time and sizes from the saved files and joins the scrill and
+# cwd from this registry at read time (--here keeps runs started in or below the cwd); it stores
+# nothing and shows no outcome - that stays with ps.
+# Setup failure warns and runs normally without saved output. No input/code/argv is stored.
+# Output may contain secrets; it stays until explicitly removed.
+#
+# When a run dies on a missing scrill or third-party package, the boot appends one stderr line
+# to the traceback - the names that exist, or `scrills install <pkg>`: raised louder, never
+# resolved.
+#
+# Exit codes: 0 ok; a run's own choice passes through (run: main()'s int, wrapped to 0..255 as
+# the OS wraps it; py: a SystemExit's code the same way); 1 an exception in scrill or py code;
+# 2 usage, unknown scrill, or not runnable; install exits with pip's code.
+import datetime
+import fcntl
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import keyword
+import os
+import re
+import subprocess
+import sys
+import time
+
+SCRIPT = os.path.realpath(__file__)
+os.environ["SCRILLS_CLI"] = SCRIPT
+SKILL_FILE = os.path.join(os.path.dirname(os.path.dirname(SCRIPT)), "SKILL.md")
+RUNTIME_FILE = os.path.join(os.path.dirname(SCRIPT), "_runtime.py")
+PTH_SOURCE = os.path.join(os.path.dirname(SCRIPT), "_resolver.py")
+_RUNTIME = None
+USAGE = """usage: scrills <verb>
+  list               the library, one "- name: description" line per scrill
+  read <name>        read the full README and entry source, without importing
+  py                 run Python from stdin, once, with the library importable
+  run <name> ...     run a scrill that defines main() as a program
+  install <pkg> ...  install a package into the shared environment (pip)
+  ps                 runs: what's running now, what died, the last 24h
+  history [id] ...   list saved responses (--here: this folder) or read one; --offset/--limit in bytes, --stream stdout|stderr
+  where              paths: layers, python, how to install a package
+  --version          the scrills version"""
+
+def fail(message, code=1):
+    print(message, file=sys.stderr)
+    sys.exit(code)
+
+
+def user_home():
+    raw = os.environ.get("SCRILLS_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".scrills")
+    return os.path.abspath(os.path.expanduser(raw))
+
+
+def project_dir(home):
+    default = os.path.realpath(os.path.join(os.path.expanduser("~"), ".scrills"))
+    step = os.getcwd()
+    while True:
+        candidate = os.path.join(step, ".scrills")
+        if os.path.isdir(candidate):
+            real = os.path.realpath(candidate)
+            if real != os.path.realpath(home) and real != default:
+                try:
+                    owner = os.stat(candidate).st_uid
+                except OSError:
+                    owner = None
+                if owner is not None and owner != os.getuid():
+                    return None, (candidate, owner)
+                return candidate, None
+        parent = os.path.dirname(step)
+        if parent == step:
+            return None, None
+        step = parent
+
+
+def layers():
+    home = user_home()
+    project, foreign = project_dir(home)
+    found = []
+    if project is not None:
+        found.append(("project", project))
+    if os.path.isdir(home):
+        found.append(("user", home))
+    return home, found, foreign
+
+
+def warn_foreign(foreign):
+    if foreign is not None:
+        print(f"scrills: ignoring {foreign[0]} as the project layer - owned by uid {foreign[1]}, not you", file=sys.stderr)
+
+
+def warn_shadows(inventory):
+    names = []
+    for name, node in sorted(inventory["nodes"].items()):
+        if node["kind"] == "group" or node["layer"] != "project":
+            continue
+        if any(item["kind"] != "group" and item["layer"] == "user"
+               and os.path.realpath(item["entry"]) != os.path.realpath(node["entry"])
+               for item in node["providers"]):
+            names.append(name if node["kind"] == "scrill" else f"{name} (a stray {os.path.basename(node['entry'])})")
+    if names:
+        print(
+            f"scrills: project scrills shadow user ones for this run: {', '.join(names)}"
+            " (process-wide - imports inside other scrills get the project one)",
+            file=sys.stderr,
+        )
+    for conflict in inventory["conflicts"]:
+        print("scrills: " + conflict, file=sys.stderr)
+
+
+def caller_project(home, found):
+    if any(label == "project" for label, _ in found):
+        return None
+    default = os.path.realpath(os.path.join(os.path.expanduser("~"), ".scrills"))
+    for entry in os.environ.get("SCRILLS_LAYERS", "").split(os.pathsep):
+        if entry and os.path.realpath(entry) not in (os.path.realpath(home), default):
+            return entry
+    return None
+
+
+def warn_lost_project(home, found):
+    caller = caller_project(home, found)
+    if caller is not None:
+        print(
+            f"scrills: no project layer - the caller had one ({caller}); spawn children from the project root to keep it",
+            file=sys.stderr,
+        )
+
+
+def library(found_layers):
+    inventory = {"nodes": {}, "ignored": [], "conflicts": []}
+    nodes, ignored = inventory["nodes"], inventory["ignored"]
+    suffixes = (importlib.machinery.EXTENSION_SUFFIXES
+                + importlib.machinery.SOURCE_SUFFIXES
+                + importlib.machinery.BYTECODE_SUFFIXES)
+
+    def walk(parents, prefix=""):
+        candidates = {}
+        for parent in parents:
+            directory, label = parent["entry"], parent["layer"]
+            real = os.path.realpath(directory)
+            if real in parent["ancestors"]:
+                ignored.append((prefix, label, "namespace symlink cycle - branch not followed"))
+                continue
+            try:
+                filenames = sorted(os.listdir(directory))
+            except OSError as error:
+                ignored.append((prefix or directory, label, f"cannot inspect the folder: {error.strerror or error}"))
+                continue
+            ancestors = (*parent["ancestors"], real)
+            names = set()
+            for filename in filenames:
+                if filename.startswith(("_", ".")):
+                    continue
+                path = os.path.join(directory, filename)
+                if os.path.isdir(path):
+                    if filename.isidentifier():
+                        names.add(filename)
+                    else:
+                        name = f"{prefix}.{filename}" if prefix else filename
+                        ignored.append((name, label, "not a valid Python identifier - each folder name is an import component; rename it, e.g. - to _"))
+                for suffix in suffixes:
+                    if filename.endswith(suffix):
+                        stem = filename[:-len(suffix)]
+                        if stem.isidentifier() and not stem.startswith("_"):
+                            names.add(stem)
+                        break
+            for part in sorted(names):
+                name = f"{prefix}.{part}" if prefix else part
+                folder = os.path.join(directory, part)
+                entries = []
+                is_directory = os.path.isdir(folder)
+                initializers = [os.path.join(folder, "__init__" + suffix) for suffix in suffixes] if is_directory else []
+                init = next((path for path in initializers if os.path.isfile(path)), None)
+                if init is not None:
+                    entries.append(("scrill" if os.path.basename(init) == "__init__.py" else "stray", init))
+                entries.extend(("stray", os.path.join(directory, part + suffix))
+                               for suffix in suffixes if os.path.isfile(os.path.join(directory, part + suffix)))
+                if is_directory and init is None:
+                    entries.append(("group", folder))
+                for kind, entry in entries:
+                    candidates.setdefault(name, []).append(
+                        {"name": name, "kind": kind, "entry": entry, "layer": label, "ancestors": ancestors})
+        count = 0
+        for name, choices in sorted(candidates.items()):
+            winner = next((item for item in choices if item["kind"] != "group"), choices[0])
+            nodes[name] = {**winner, "providers": choices}
+            if winner["kind"] != "group":
+                count += winner["kind"] == "scrill"
+                for item in choices:
+                    if item["kind"] == "group":
+                        kind = "scrill" if winner["kind"] == "scrill" else "stray module"
+                        inventory["conflicts"].append(
+                            f"{name}  ({item['layer']}, group blocked by {winner['layer']} {kind} {name}; "
+                            "regular Python packages/modules take precedence over namespace groups)")
+                continue
+            children = walk(choices, name)
+            count += children
+            if children:
+                continue
+            for item in choices:
+                if any(entry[:2] == (name, item["layer"]) for entry in ignored):
+                    continue
+                folder = item["entry"]
+                init = os.path.join(folder, "__init__.py")
+                if os.path.lexists(init):
+                    reason = "__init__.py is a dangling symlink or not a file"
+                elif os.path.lexists(os.path.join(folder, "README.md")):
+                    reason = "a manual without an entry - add __init__.py to make it a scrill"
+                elif any(node["kind"] == "stray" and node["name"].rpartition(".")[0] == name for node in nodes.values()):
+                    reason = "no __init__.py - __init__.py is always the scrill entry"
+                else:
+                    continue
+                ignored.append((name, item["layer"], reason))
+        return count
+
+    walk([{"layer": label, "entry": directory, "ancestors": ()} for label, directory in found_layers])
+    return inventory
+
+
+def known_names(inventory):
+    return sorted(name for name, node in inventory["nodes"].items() if node["kind"] != "group")
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def runtime_module():
+    global _RUNTIME
+    if _RUNTIME is None:
+        try:
+            spec = importlib.util.spec_from_file_location("_scrills_runtime", RUNTIME_FILE)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            spec.loader.exec_module(module)
+        except (OSError, SyntaxError) as error:
+            fail(f"scrills: cannot load {RUNTIME_FILE}: {error}\nReinstall keeping the skills/scrills/ folder intact")
+        _RUNTIME = module
+    return _RUNTIME
+
+
+def entry_documents(name, entry):
+    reader = runtime_module()
+    manual = reader.read_manual(entry)
+    source, notices, error = reader.read_source(entry)
+    notices = manual.metadata.notices + notices
+    if any(keyword.iskeyword(part) for part in name.split(".")):
+        notices.append(f"(python keyword in {name} - import statements won't parse; rename, or reach it via run/importlib)")
+    return manual, source, notices, manual.error or error
+
+
+def resolve_entry(name, inventory, verb):
+    parts = name.split(".")
+    if any(not part.isidentifier() or part.startswith("_") for part in parts):
+        fail(f"scrills {verb}: {name} is not a valid Python identifier path - use visible dot-separated folder names", 2)
+    nodes = inventory["nodes"]
+    for length in range(1, len(parts)):
+        parent = nodes.get(".".join(parts[:length]))
+        if parent is not None and parent["kind"] != "group":
+            kind = "scrill" if parent["kind"] == "scrill" else "stray module"
+            fail(f"scrills {verb}: {parent['name']} is a {kind}, not a group; its submodules are implementation, not separate scrills", 2)
+    provider = nodes.get(name)
+    if provider is not None and provider["kind"] == "stray":
+        fail(f"scrills {verb}: {name} is a stray module - not a scrill; import it from py or fold it into a folder with __init__.py and README.md ({provider['entry']})", 2)
+    if provider is None or provider["kind"] == "group":
+        for ignored_name, _, reason in inventory["ignored"]:
+            if ignored_name == name:
+                fail(f"scrills {verb}: {name} can't {verb} - {reason}", 2)
+        available = ", ".join(sorted(entry for entry, detail in nodes.items()
+                                     if detail["kind"] == "scrill" and (provider is None or entry.startswith(name + ".")))) or "none yet"
+        if provider is not None:
+            fail(f"scrills {verb}: {name} is a group, not a scrill (available: {available})", 2)
+        fail(f"scrills {verb}: there's no scrill named {name} (available: {available})", 2)
+    return provider
+
+
+def cmd_read(argv):
+    if len(argv) != 1:
+        fail("usage: scrills read <name>", 2)
+    name = argv[0]
+    _, found, foreign = layers()
+    warn_foreign(foreign)
+    provider = resolve_entry(name, library(found), "read")
+    manual, source, notices, error = entry_documents(name, provider["entry"])
+    print(f"scrill: {name}\nlayer: {provider['layer']}\ndirectory: {os.path.dirname(provider['entry'])}")
+    print("Reading material, not execution or a security verdict. Follow relevant imports before use.")
+    for notice in notices:
+        print(f"scrills read: {notice}", file=sys.stderr)
+    for path, text in ((manual.path, manual.text), (provider["entry"], source)):
+        filename = os.path.basename(path)
+        if text is None:
+            print(f"\n=== {filename} - unavailable: {path} ===")
+            continue
+        print(f"\n=== {filename} - {len(text.splitlines())} lines - {path} ===")
+        sys.stdout.write(text)
+        if text and not text.endswith("\n"):
+            sys.stdout.write("\n")
+        print(f"=== end {filename} ===")
+    if error is not None:
+        sys.exit(1)
+
+
+def venv_python(home):
+    return os.path.join(home, ".venv", "bin", "python")
+
+
+def write_ignore(directory):
+    path = os.path.join(directory, ".gitignore")
+    if not os.path.exists(path):
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("*\n")
+
+
+def runs_dir(home):
+    return os.path.join(home, ".runs")
+
+
+def card_path(home, pid):
+    return os.path.join(runs_dir(home), f"{pid}.json")
+
+
+def log_path(home):
+    return os.path.join(runs_dir(home), "log.jsonl")
+
+
+def log_lock_path(home):
+    return os.path.join(runs_dir(home), "log.lock")
+
+
+def take_log_lock(home, operation):
+    fd = None
+    try:
+        fd = os.open(log_lock_path(home), os.O_RDWR | os.O_CREAT, 0o644)
+        fcntl.flock(fd, operation)
+        return fd
+    except OSError:
+        if fd is not None:
+            os.close(fd)
+        return None
+
+
+def now_iso():
+    return datetime.datetime.now().astimezone().isoformat(timespec="microseconds")
+
+
+def who():
+    explicit = os.environ.get("SCRILLS_WHO", "").strip()
+    if explicit:
+        return explicit
+    try:
+        return "tty" if sys.stderr.isatty() else "unknown"
+    except (AttributeError, OSError, ValueError):
+        return "unknown"
+
+
+def lineage():
+    raw = os.environ.get("TRACEPARENT", "").strip().lower()
+    match = re.match(r"^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$", raw)
+    if match and match.group(1) != "ff" and set(match.group(2)) != {"0"} and set(match.group(3)) != {"0"}:
+        return match.group(2), match.group(3), match.group(4)
+    return os.urandom(16).hex(), None, "01"
+
+
+def alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def append_log(home, record):
+    lock = None
+    try:
+        directory = runs_dir(home)
+        os.makedirs(directory, exist_ok=True)
+        write_ignore(directory)
+        lock = take_log_lock(home, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path = log_path(home)
+        handle = open(path, "a", encoding="utf-8")
+        try:
+            if lock is not None and os.path.getsize(path) > 1048576:
+                os.replace(path, os.path.join(directory, "log.prev.jsonl"))
+                handle.close()
+                handle = open(path, "a", encoding="utf-8")
+            handle.write(json.dumps(record) + "\n")
+        finally:
+            handle.close()
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+def sweep_lock(home):
+    try:
+        directory = runs_dir(home)
+        os.makedirs(directory, exist_ok=True)
+        fd = os.open(os.path.join(directory, "sweep.lock"), os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def recorded_ids(home):
+    return {record["id"] for record in log_records(home) if isinstance(record.get("id"), str) and record["id"]}
+
+
+def load_card(path):
+    text = read_text(path)
+    if text is None:
+        return None
+    try:
+        card = json.loads(text)
+    except ValueError:
+        return None
+    return card if isinstance(card, dict) else None
+
+
+def make_card(verb, name, layer, pid, run_id, trace, parent):
+    card = {"verb": verb, "name": name, "id": run_id, "trace": trace, "pid": pid, "cwd": os.getcwd(), "who": who(), "started": now_iso()}
+    if parent is not None:
+        card["parent"] = parent
+    if layer is not None:
+        card["layer"] = layer
+    return card
+
+
+def register(home, card):
+    pid = card["pid"]
+    try:
+        directory = runs_dir(home)
+        os.makedirs(directory, exist_ok=True)
+        write_ignore(directory)
+        path = card_path(home, pid)
+        if os.path.exists(path):
+            lock = sweep_lock(home)
+            try:
+                stale = load_card(path)
+                if stale is not None:
+                    stale_id = stale.get("id")
+                    if not (isinstance(stale_id, str) and stale_id and stale_id in recorded_ids(home)):
+                        append_log(home, {**stale, "status": "died", "pruned": now_iso()})
+            finally:
+                if lock is not None:
+                    os.close(lock)
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+        locked = None
+        try:
+            os.write(fd, json.dumps(card).encode("utf-8"))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.set_inheritable(fd, True)
+                locked = fd
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        except OSError:
+            os.close(fd)
+            raise
+        return card, locked
+    except OSError:
+        return None, None
+
+
+def held(path, pid):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return alive(pid)
+        return False
+    finally:
+        os.close(fd)
+
+
+def sweep(home):
+    running, recorded, unrecorded = [], [], []
+    directory = runs_dir(home)
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return running, recorded, unrecorded
+    if not any(name.endswith(".json") and name[:-5].isdigit() for name in names):
+        return running, recorded, unrecorded
+    lock = sweep_lock(home)
+    try:
+        candidates = []
+        for filename in names:
+            stem, extension = os.path.splitext(filename)
+            if extension != ".json" or not stem.isdigit():
+                continue
+            path = os.path.join(directory, filename)
+            card = load_card(path)
+            if card is None:
+                if os.path.exists(path):
+                    print(f"scrills ps: cannot read {path} (left in place)", file=sys.stderr)
+                continue
+            pid = card["pid"] if isinstance(card.get("pid"), int) else int(stem)
+            if held(path, pid):
+                running.append(card)
+            else:
+                candidates.append((path, card))
+        known = recorded_ids(home) if candidates else set()
+        for path, card in candidates:
+            ident = card.get("id")
+            if isinstance(ident, str) and ident and ident in known:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                continue
+            if append_log(home, {**card, "status": "died", "pruned": now_iso()}):
+                if isinstance(ident, str) and ident:
+                    known.add(ident)
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                recorded.append(card)
+            else:
+                unrecorded.append(card)
+    finally:
+        if lock is not None:
+            os.close(lock)
+    return running, recorded, unrecorded
+
+
+def writable_library_error(home, path, error):
+    fail(
+        f"scrills: cannot use {path}: {error.strerror or error}\n"
+        f"The user library ({home}) must be a writable directory - fix it, or point SCRILLS_HOME at one"
+    )
+
+
+def venv_ready_path(home):
+    return os.path.join(home, ".venv", ".scrills-ready")
+
+
+def venv_ready(home):
+    return read_text(venv_ready_path(home)) == "1\n" and os.path.exists(venv_python(home))
+
+
+def mark_venv_ready(home):
+    path = venv_ready_path(home)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write("1\n")
+        os.replace(tmp, path)
+    except OSError as error:
+        fail(
+            f"scrills: cannot mark the environment ready at {path}: {error.strerror or error}\n"
+            f"Fix the permissions, or delete {os.path.join(home, '.venv')} and rerun"
+        )
+
+
+def validate_venv(home):
+    target = os.path.join(home, ".venv")
+    python = venv_python(home)
+
+    def refuse(reason):
+        fail(
+            f"scrills: {target} is not a complete environment ({reason}).\n"
+            f"Rebuild it: rm -rf {target}  - then rerun, and reinstall any packages (scrills install ...)"
+        )
+
+    if not os.path.isdir(target):
+        refuse("not a directory")
+    if not os.path.isfile(os.path.join(target, "pyvenv.cfg")):
+        refuse("no pyvenv.cfg")
+    if not os.path.exists(python):
+        refuse("bin/python is missing or dangling")
+    if site_packages(home) is None:
+        refuse("no site-packages")
+    prefix_check = "import sys, os; sys.exit(0 if os.path.realpath(sys.prefix) == os.path.realpath(sys.argv[1]) and sys.prefix != sys.base_prefix else 3)"
+    for command, reason in (
+        ([python, "-I", "-c", prefix_check, target], "its python does not identify it as its own environment"),
+        ([python, "-I", "-m", "pip", "--isolated", "install", "--help"], "its pip cannot run - likely an interrupted first build"),
+    ):
+        try:
+            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            refuse(reason)
+            return
+        if result.returncode != 0:
+            refuse(reason)
+
+
+def ensure_venv(home):
+    python = venv_python(home)
+    if venv_ready(home):
+        return python
+    target = os.path.join(home, ".venv")
+    if os.path.lexists(python) and not os.path.exists(python):
+        fail(
+            f"scrills: {python} points at a python that no longer exists (removed or upgraded).\n"
+            f"Rebuild the environment: rm -rf {target}  - then rerun, and reinstall any packages (scrills install ...)"
+        )
+    try:
+        os.makedirs(runs_dir(home), exist_ok=True)
+        write_ignore(runs_dir(home))
+    except OSError as error:
+        writable_library_error(home, runs_dir(home), error)
+    lock_path = os.path.join(runs_dir(home), "venv.lock")
+    lock = None
+    try:
+        lock = open(lock_path, "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except OSError as error:
+        if lock is not None:
+            lock.close()
+        writable_library_error(home, lock_path, error)
+    with lock:
+        if venv_ready(home):
+            return python
+        if not os.path.exists(target):
+            print(f"creating the scrills environment at {target} (first run, a few seconds)", file=sys.stderr)
+            result = subprocess.run(
+                [sys.executable, "-m", "venv", target],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            if result.returncode != 0 or not os.path.exists(python):
+                detail = result.stdout.strip() or f"exit {result.returncode}"
+                fail(f"scrills: creating the environment at {target} failed: {detail}\nCreate it by hand: {sys.executable} -m venv {target}")
+            write_ignore(target)
+        validate_venv(home)
+        mark_venv_ready(home)
+    return python
+
+
+def site_packages(home):
+    venv = os.path.join(home, ".venv")
+    cfg = read_text(os.path.join(venv, "pyvenv.cfg"))
+    if cfg:
+        for line in cfg.splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "version" and value.strip():
+                stated = os.path.join(venv, "lib", "python" + ".".join(value.strip().split(".")[:2]), "site-packages")
+                if os.path.isdir(stated):
+                    return stated
+                break
+
+    def order(path):
+        found = re.match(r"python(\d+)\.(\d+)$", os.path.basename(os.path.dirname(path)))
+        return (int(found.group(1)), int(found.group(2))) if found else (0, 0)
+
+    matches = sorted(glob.glob(os.path.join(venv, "lib", "python*", "site-packages")), key=order)
+    return matches[-1] if matches else None
+
+
+def ensure_pth(home):
+    site = site_packages(home)
+    if site is None:
+        fail(f"scrills: {os.path.join(home, '.venv')} has no site-packages; delete it and rerun to rebuild")
+    wrote = False
+    pth_source = read_text(PTH_SOURCE)
+    if pth_source is None:
+        fail(f"scrills: {PTH_SOURCE} is missing - reinstall keeping the skills/scrills/ folder intact")
+    for filename, text in (
+        ("_scrills_pth.py", pth_source),
+        ("scrills.pth", "import _scrills_pth; _scrills_pth.install()\n"),
+        ("scrills.start", "_scrills_pth:install\n"),
+    ):
+        path = os.path.join(site, filename)
+        if read_text(path) == text:
+            continue
+        tmp = f"{path}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(tmp, path)
+            wrote = True
+        except OSError as error:
+            fail(f"scrills: cannot install the resolver at {path}: {error}\nFix the permissions, or delete {os.path.join(home, '.venv')} and rerun")
+    if wrote:
+        check = subprocess.run(
+            [venv_python(home), "-I", "-c", "import scrills"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if check.returncode != 0:
+            detail = (check.stdout or "").strip() or f"exit {check.returncode}"
+            fail(
+                f"scrills: the resolver was written to {site}, but this venv's python does not run it: {detail}\n"
+                f"Rebuild the environment: rm -rf {os.path.join(home, '.venv')}  - then rerun"
+            )
+
+
+def ensure_runtime(home):
+    python = ensure_venv(home)
+    ensure_pth(home)
+    for folder in (".pycache", ".state"):
+        try:
+            path = os.path.join(home, folder)
+            os.makedirs(path, exist_ok=True)
+            write_ignore(path)
+        except OSError:
+            pass
+    return python
+
+
+def child_flags(home):
+    return ["-I", "-X", "pycache_prefix=" + os.path.join(home, ".pycache")]
+
+
+def boot_ctx(home, verb, card, lock_fd, started, run_id, trace, flags, known):
+    return {
+        "verb": verb,
+        "card": card,
+        "card_path": card_path(home, os.getpid()),
+        "lock_fd": lock_fd,
+        "log": log_path(home),
+        "prev": os.path.join(runs_dir(home), "log.prev.jsonl"),
+        "started": started,
+        "traceparent": "00-" + trace + "-" + run_id + "-" + flags,
+        "known": known,
+    }
+
+
+def boot_path():
+    if not os.path.isfile(RUNTIME_FILE):
+        fail(f"scrills: {RUNTIME_FILE} is missing - reinstall keeping the skills/scrills/ folder intact")
+    return RUNTIME_FILE
+
+
+def version():
+    text = read_text(SKILL_FILE)
+    if text is None:
+        return "unknown (skills/scrills/SKILL.md missing from the clone - reinstall from a complete clone)"
+    inside = False
+    under_metadata = False
+    for line in text.splitlines():
+        if line.strip() == "---":
+            if inside:
+                break
+            inside = True
+            continue
+        if not inside:
+            continue
+        if re.match(r"^\S", line):
+            under_metadata = line.strip() == "metadata:"
+            continue
+        match = re.match(r"^\s+version:\s*(\S+)\s*$", line) if under_metadata else None
+        if match:
+            value = match.group(1)
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            return value
+    return "unknown (no metadata.version in SKILL.md's frontmatter)"
+
+
+def export_layers(found):
+    os.environ["SCRILLS_LAYERS"] = os.pathsep.join(directory for _, directory in found)
+
+
+def execute(home, found, inventory, verb, name, layer, argv, boot):
+    python = ensure_runtime(home)
+    export_layers(found)
+    run_id = os.urandom(8).hex()
+    trace, parent, flags = lineage()
+    info = make_card(verb, name, layer, os.getpid(), run_id, trace, parent)
+    try:
+        response = runtime_module().start_response(home, run_id)
+    except (OSError, ValueError) as error:
+        response = None
+        runtime_module().notice(2, f"scrills: cannot prepare response history: {error}; running without saved output")
+    card, lock_fd = register(home, info)
+    context = boot_ctx(home, verb, card, lock_fd, time.time(), run_id, trace, flags, known_names(inventory))
+    context.update(history=response)
+    os.environ["SCRILLS_BOOT_CTX"] = json.dumps(context)
+    os.execv(python, [python, *child_flags(home), boot, *argv])
+
+
+def cmd_py(argv):
+    if argv:
+        fail(f"scrills py: unknown argument {argv[0]}\n{USAGE}", 2)
+    if sys.stdin is None or sys.stdin.isatty():
+        fail("scrills py: no code on stdin. Pass it as a heredoc:\n  scrills py <<'PY'\n  ...\n  PY", 2)
+    boot = boot_path()
+    home, found, foreign = layers()
+    warn_foreign(foreign)
+    inventory = library(found)
+    warn_shadows(inventory)
+    warn_lost_project(home, found)
+    execute(home, found, inventory, "py", "py", None, [], boot)
+
+
+def cmd_run(argv):
+    if not argv:
+        fail("usage: scrills run <name> [args...]", 2)
+    name = argv[0]
+    boot = boot_path()
+    home, found, foreign = layers()
+    warn_foreign(foreign)
+    inventory = library(found)
+    warn_shadows(inventory)
+    warn_lost_project(home, found)
+    provider = resolve_entry(name, inventory, "run")
+    manual = runtime_module().read_manual(provider["entry"])
+    if manual.error is not None:
+        fail(f"scrills run: {name} is not ready - {manual.error}", 2)
+    execute(home, found, inventory, "run", name, provider["layer"], [name, *argv[1:]], boot)
+
+
+def cmd_install(argv):
+    if not argv:
+        fail("usage: scrills install <package> [pip args...]", 2)
+    home, _, _ = layers()
+    python = ensure_runtime(home)
+    os.execv(python, [python, *child_flags(home), "-m", "pip", "install", *argv])
+
+
+def cmd_list(argv):
+    if argv:
+        fail(f"scrills list: unknown argument {argv[0]}\n{USAGE}", 2)
+    home, found, foreign = layers()
+    warn_foreign(foreign)
+    inventory = library(found)
+    nodes = inventory["nodes"]
+    if not any(node["kind"] == "scrill" for node in nodes.values()):
+        where = " or ".join(directory for _, directory in found) or home
+        print(f"no scrills yet; the library is {where}")
+    for name, node in sorted(nodes.items()):
+        if node["kind"] != "scrill":
+            continue
+        manual, _, notices, _ = entry_documents(name, node["entry"])
+        print(f"- {name}: {manual.metadata.description}".rstrip())
+        for notice in notices:
+            print(f"  {notice}")
+    for name, node in sorted(nodes.items()):
+        for item in node["providers"]:
+            if item["kind"] == "scrill" and node["kind"] == "scrill" and item["layer"] != node["layer"]:
+                print(f"{name}  ({item['layer']}, shadowed by {node['layer']})")
+            if item["kind"] != "stray":
+                continue
+            filename = os.path.basename(item["entry"])
+            prefix = name.rpartition(".")[0]
+            display = f"{prefix}.{filename}" if prefix else filename
+            if node["kind"] == "scrill":
+                if item["layer"] == node["layer"]:
+                    reason = f"the {name}/ folder beside it wins; fold it into the folder"
+                else:
+                    reason = f"shadowed by the {node['layer']} scrill {name}; invisible here"
+            elif item["entry"] != node["entry"]:
+                reason = f"shadowed by the {node['layer']}'s {os.path.basename(node['entry'])}; invisible here"
+            else:
+                beaten = next((entry for entry in node["providers"] if entry["kind"] == "scrill"), None)
+                reason = (f"shadows the {beaten['layer']} scrill {name}: imports get this file; fold it into a folder"
+                          if beaten else f"importable as scrills.{name}, invisible here; fold it into a folder")
+            print(f"{display}  ({item['layer']}, stray module - {reason})")
+    for conflict in inventory["conflicts"]:
+        print(conflict)
+    for name, label, reason in inventory["ignored"]:
+        print(f"{name}  ({label}, ignored - {reason})")
+
+
+def tilde(path):
+    if not isinstance(path, str):
+        return "?"
+    homedir = os.path.expanduser("~")
+    if path == homedir or path.startswith(homedir + os.sep):
+        return "~" + path[len(homedir):]
+    return path
+
+
+def age(started):
+    try:
+        begin = datetime.datetime.fromisoformat(started)
+        seconds = max(0, int((datetime.datetime.now(begin.tzinfo) - begin).total_seconds()))
+    except (TypeError, ValueError):
+        return "?"
+    for unit, span in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= span:
+            return f"{seconds // span}{unit}"
+    return f"{seconds}s"
+
+
+def clock(started):
+    return started[11:16] if isinstance(started, str) and len(started) >= 16 else "?"
+
+
+def log_records(home):
+    records = []
+    directory = runs_dir(home)
+    lock = take_log_lock(home, fcntl.LOCK_SH)
+    try:
+        for filename in ("log.prev.jsonl", "log.jsonl"):
+            text = read_text(os.path.join(directory, filename))
+            if not text:
+                continue
+            for line in text.splitlines():
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict):
+                    records.append(record)
+    finally:
+        if lock is not None:
+            os.close(lock)
+    return records
+
+
+def run_identities(home):
+    directory = runs_dir(home)
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        names = []
+    cards = [load_card(os.path.join(directory, name)) for name in names if name.endswith(".json") and name[:-5].isdigit()]
+    return {record["id"]: record for record in (*log_records(home), *cards)
+            if record is not None and isinstance(record.get("id"), str)}
+
+
+def within_day(record):
+    try:
+        begin = datetime.datetime.fromisoformat(record.get("started", ""))
+    except (TypeError, ValueError):
+        return False
+    seconds = (datetime.datetime.now(begin.tzinfo) - begin).total_seconds()
+    return 0 <= seconds <= 86400
+
+
+def cmd_ps(argv):
+    if argv:
+        fail(f"scrills ps: unknown argument {argv[0]}\n{USAGE}", 2)
+    home, _, _ = layers()
+    running, died, unrecorded = sweep(home)
+    lines = []
+    if running:
+        lines.append("running:")
+        for card in running:
+            lines.append(
+                f"  {card.get('name', '?')}  pid {card.get('pid', '?')}  {age(card.get('started'))}"
+                f"  {tilde(card.get('cwd', '?'))}  ({card.get('who', '?')})"
+            )
+    else:
+        lines.append("running: nothing")
+    if died:
+        lines.append("died (found now, recorded):")
+        for card in died:
+            lines.append(
+                f"  {card.get('name', '?')}  pid {card.get('pid', '?')}  started {clock(card.get('started'))}"
+                f"  {tilde(card.get('cwd', '?'))}"
+            )
+    if unrecorded:
+        lines.append("died (found now, could not record - card kept, will retry):")
+        for card in unrecorded:
+            lines.append(
+                f"  {card.get('name', '?')}  pid {card.get('pid', '?')}  started {clock(card.get('started'))}"
+                f"  {tilde(card.get('cwd', '?'))}"
+            )
+    day = [record for record in log_records(home) if within_day(record)]
+    if day:
+        errors = [record for record in day if record.get("status") == "error"]
+        counts, named = {}, {}
+        for record in day:
+            status = record.get("status")
+            status = status if isinstance(status, str) and status else "?"
+            counts[status] = counts.get(status, 0) + 1
+            if status == "outcome":
+                name = record.get("outcome")
+                name = name if isinstance(name, str) and name else "?"
+                named[name] = named.get(name, 0) + 1
+        parts = [f"{counts.get('ok', 0)} ok"]
+        if named:
+            breakdown = ", ".join(f"{count} {name}" for name, count in sorted(named.items()))
+            parts.append(f"{counts['outcome']} outcome ({breakdown})")
+        parts.extend(
+            f"{count} {status}" for status, count in sorted(counts.items()) if status not in ("ok", "outcome", "error", "died")
+        )
+        parts.extend((f"{len(errors)} error", f"{counts.get('died', 0)} died"))
+        lines.append(f"last 24h: {len(day)} runs - {', '.join(parts)}")
+        for record in errors[-5:]:
+            detail = ""
+            if record.get("error_type"):
+                detail = f" - {record['error_type']}"
+                if record.get("error_at"):
+                    detail += f" at {tilde(str(record['error_at']))}"
+            lines.append(
+                f"  error: {record.get('name', '?')} exit {record.get('exit', '?')}"
+                f" at {clock(record.get('started'))} in {tilde(record.get('cwd', '?'))}{detail}"
+            )
+    else:
+        lines.append("last 24h: no runs recorded")
+    lines.append(f"log: {log_path(home)}")
+    print("\n".join(lines))
+
+
+def cmd_where(argv):
+    if argv:
+        fail(f"scrills where: unknown argument {argv[0]}\n{USAGE}", 2)
+    home, found, foreign = layers()
+    project = next((directory for label, directory in found if label == "project"), None)
+    python = venv_python(home)
+    site = site_packages(home)
+    if project:
+        project_line = f"project: {project}"
+    elif foreign:
+        project_line = f"project: none (nearest .scrills at {foreign[0]} is owned by uid {foreign[1]}, not you - ignored)"
+    else:
+        caller = caller_project(home, found)
+        tail = f"; the caller had one: {caller}" if caller else ""
+        project_line = f"project: none (no .scrills between {os.getcwd()} and /{tail})"
+    lines = [
+        project_line,
+        f"user library: {home}" + ("" if os.path.isdir(home) else "  (not created yet)"),
+        f"python: {python}" + ("" if os.path.exists(python) else "  (created by the first py or run call)"),
+        f"resolver: {site}" if site else "resolver: none yet  (created with the environment)",
+        f"packages: scrills install <package>  (= {python} -m pip install)",
+    ]
+    print("\n".join(lines))
+
+
+def relaunch():
+    python = venv_python(user_home())
+    try:
+        if not os.path.exists(python):
+            if os.path.lexists(python):
+                print(f"scrills: {python} is dangling - staying on {sys.executable}; py or run prints the remedy", file=sys.stderr)
+            return
+        if os.path.realpath(python) == os.path.realpath(sys.executable):
+            return
+        os.execv(python, [python, "-I", SCRIPT, *sys.argv[1:]])
+    except OSError:
+        pass
+
+
+def main():
+    if sys.version_info < (3, 13):
+        fail(
+            f"scrills requires Python 3.13 or newer; {sys.executable} is {'.'.join(map(str, sys.version_info[:3]))}.\n"
+            "Use Python 3.13+ as python3 on PATH, including scheduled jobs.\n"
+            f"If the shared environment uses an older Python, remove only {os.path.join(user_home(), '.venv')} "
+            "and rerun; reinstall packages with scrills install."
+        )
+    if sys.argv[1:2] != ["history"]:
+        relaunch()
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        sys.exit(0 if argv else 2)
+    verb, rest = argv[0], argv[1:]
+    if verb == "--version":
+        if rest:
+            fail(f"scrills --version: unknown argument {rest[0]}\n{USAGE}", 2)
+        print(version())
+    elif verb == "list":
+        cmd_list(rest)
+    elif verb == "read":
+        cmd_read(rest)
+    elif verb == "py":
+        cmd_py(rest)
+    elif verb == "run":
+        cmd_run(rest)
+    elif verb == "install":
+        cmd_install(rest)
+    elif verb == "ps":
+        cmd_ps(rest)
+    elif verb == "history":
+        sys.exit(runtime_module().show_history(user_home(), rest, run_identities))
+    elif verb == "where":
+        cmd_where(rest)
+    else:
+        fail(f"scrills: unknown verb {verb}\n{USAGE}", 2)
+
+
+if __name__ == "__main__":
+    main()

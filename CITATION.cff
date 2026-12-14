@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use Scrills in your work, please cite the software."
+type: software
+title: "Scrills: Composable Python Capabilities for AI Agents"
+authors:
+  - given-names: Yuda
+    family-names: Mandelbaum
+abstract: >-
+  Scrills is a command-line tool for discovering, reading, importing and running
+  reusable Python capabilities across coding agents and terminal sessions.
+license: Apache-2.0
+repository-code: "https://github.com/yuda03979/scrills"
+url: "https://yuda03979.github.io/scrills/"
+keywords:
+  - AI agents
+  - agent skills
+  - Python
+  - tool composition
+  - code execution
